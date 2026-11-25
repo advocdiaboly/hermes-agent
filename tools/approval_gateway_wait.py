@@ -191,6 +191,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     from tools.approval_notify_lease import current
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
+    # A redispatched summary only carries redacted source. Keep its existing host request identity.
+    redispatch_id = approval_data.get("request_id") if approval_data.get("summary") is not None else None
     entry = _ApprovalEntry(approval_data)
     if identity is not None:
         # Two commands that render alike after redaction must not share one session/always answer.
@@ -215,7 +217,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
                 leader = next((e for e in _approval._gateway_queues.get(session_key, [])
                                if e.owner is owner and e.identity == entry.identity
                                and list(e.data.get("pattern_keys") or []) == keys
-                               and _same_answerers(e.authority, entry.authority)), None)
+                               and _same_answerers(e.authority, entry.authority)
+                               and (redispatch_id is None or e.data.get("request_id") == redispatch_id)
+                               and all(e.data.get(k) == entry.data.get(k)
+                                       for k in ("approval_reason", "summary", "summary_language"))), None)
             if leader is None:
                 _enqueue()
                 break

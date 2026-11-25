@@ -226,11 +226,12 @@ def build_profile_terminal_scope(
         raise TerminalPolicyUnavailable(f"cannot resolve terminal config in {home}: {exc}") from exc
     raw_terminal = None
     if has_config:
+        from hermes_cli.config import _expand_env_vars
         from hermes_cli.config_backend import read_config_doc_readonly
 
         try:
             # Signature-cached: a scope is rebuilt per routed turn/poll, the file rarely changes.
-            raw = read_config_doc_readonly(config_path)
+            raw = _expand_env_vars(read_config_doc_readonly(config_path))
         except Exception as exc:
             raise TerminalPolicyUnavailable(f"cannot parse {config_path}: {exc}") from exc
         raw_terminal = raw.get("terminal") if isinstance(raw, dict) else None

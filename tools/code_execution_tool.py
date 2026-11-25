@@ -727,12 +727,15 @@ def execute_code(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    approval_reason: str | None = None,
 ) -> str:
     """Run Python in the session's persistent kernel (local) or on the remote terminal backend,
     with RPC access to a subset of Hermes tools; returns the JSON result string. "Sandbox" means
     the security envelope (env scrubbing, tool whitelist + call budget, output redaction), not an
     isolation jail: default `project` mode runs in the session's cwd with the project venv.
     ``enabled_tools`` ∩ SANDBOX_ALLOWED_TOOLS; ``reset`` kills the existing kernel first."""
+    if approval_reason is not None and (not isinstance(approval_reason, str) or not approval_reason.strip()):
+        return tool_error("approval_reason must be a non-empty string describing the intended effects")
     # Fail closed under a terminal-policy refusal scope: the routed profile's terminal
     # policy is unresolved, so refuse rather than inherit the launch process's ambient policy.
     try:
@@ -776,7 +779,9 @@ def execute_code(
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.
     # See #30882.
     from tools.approval import check_execute_code_guard
-    _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
+    _guard = check_execute_code_guard(
+        code, env_type, has_host_access=_docker_has_host_access(_env_config),
+        **({"approval_reason": approval_reason} if approval_reason is not None else {}))
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",
                              user_summary=_guard.get("user_summary"))
@@ -915,16 +920,22 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
             "properties": {
                 "code": {"type": "string",
                          "description": "Python code to execute; print your final result to stdout."},
+                "approval_reason": {"type": "string", "minLength": 1, "description": (
+                    "Concise declared plan in the user\'s language: purpose, concrete intended targets and effects, "
+                    "and known limits from the current task/preparation results. It is not permission or proof of safety. "
+                    "Never include secrets or claim unobserved facts.")},
                 "reset": {"type": "boolean", "description": (
                     "Discard the kernel's persistent state and start fresh before running this code.")},
             },
-            "required": ["code"],
+            "required": ["code", "approval_reason"],
         },
     }
 
 
 # Registration-time schema (all sandbox tools, configured mode); model_tools.py rebuilds per-session.
 EXECUTE_CODE_SCHEMA = build_execute_code_schema()
+# The registry accepts legacy calls; model_tools builds the stricter per-turn schema.
+EXECUTE_CODE_SCHEMA["parameters"]["required"] = ["code"]
 
 
 def _execute_code_handler(args: dict, **kwargs) -> str:
@@ -942,7 +953,8 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     return execute_code(code=code or "", task_id=kwargs.get("task_id"),
                         enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
                         session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
-                        conversation_id=kwargs.get("conversation_id"))
+                        conversation_id=kwargs.get("conversation_id"),
+                        **({"approval_reason": args["approval_reason"]} if "approval_reason" in args else {}))
 
 
 registry.register(

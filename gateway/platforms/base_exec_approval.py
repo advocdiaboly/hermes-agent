@@ -16,7 +16,7 @@ No imports from ``gateway.platforms.base`` or ``gateway.run`` — both import th
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
@@ -30,9 +30,9 @@ APPROVAL_TIMED_OUT_NOTICE = (
     "Ask me to try again if you still want it, or raise approvals.timeout in config.yaml.")
 
 
-def ea_header_text() -> str:
+def ea_header_text(lang: str | None = None) -> str:
     """Localized ``EA_HEADER_TEXT``."""
-    return t("gateway.exec_approval.header")
+    return t("gateway.exec_approval.header", lang=lang)
 
 
 def ea_reason_label_text() -> str:
@@ -40,9 +40,9 @@ def ea_reason_label_text() -> str:
     return t("gateway.exec_approval.reason_label")
 
 
-def ea_smart_deny_line_text() -> str:
+def ea_smart_deny_line_text(lang: str | None = None) -> str:
     """Localized smart-deny sentence (bare; adapters add their own line breaks/markup)."""
-    return t("gateway.exec_approval.smart_deny_line")
+    return t("gateway.exec_approval.smart_deny_line", lang=lang)
 
 
 def ea_default_reason_text() -> str:
@@ -50,13 +50,13 @@ def ea_default_reason_text() -> str:
     return t("gateway.exec_approval.default_reason")
 
 
-def ea_action_labels() -> dict[str, str]:
+def ea_action_labels(lang: str | None = None) -> dict[str, str]:
     """Localized ``choice -> button label`` for the four approval tiers."""
     return {
-        "once": t("gateway.exec_approval.action_once"),
-        "session": t("gateway.exec_approval.action_session"),
-        "always": t("gateway.exec_approval.action_always"),
-        "deny": t("gateway.exec_approval.action_deny"),
+        "once": t("gateway.exec_approval.action_once", lang=lang),
+        "session": t("gateway.exec_approval.action_session", lang=lang),
+        "always": t("gateway.exec_approval.action_always", lang=lang),
+        "deny": t("gateway.exec_approval.action_deny", lang=lang),
     }
 
 
@@ -71,16 +71,16 @@ def approval_timeout_seconds() -> int:
     return _get_approval_timeout()
 
 
-def format_approval_window(seconds: int) -> str:
+def format_approval_window(seconds: int, *, lang: str | None = None) -> str:
     """Human wording for a timeout (300 → "5 minutes"); one formatter shared with the CLI notice and
     the tool result's ``user_summary`` — see ``tools.approval_context.format_approval_window``."""
     from tools.approval_context import format_approval_window as _shared
-    return _shared(seconds)
+    return _shared(seconds, lang=lang)
 
 
-def format_approval_deadline_line(timeout_s: int) -> str:
+def format_approval_deadline_line(timeout_s: int, *, lang: str | None = None) -> str:
     """The last line of every approval prompt: doing nothing is a safe no."""
-    return t("gateway.exec_approval.deadline", window=format_approval_window(timeout_s))
+    return t("gateway.exec_approval.deadline", lang=lang, window=format_approval_window(timeout_s, lang=lang))
 
 
 def format_approval_timed_out_notice(timeout_s: int) -> str:
@@ -125,21 +125,40 @@ def exec_approval_cmd_budget(adapter: Any, description: str, smart_denied: bool)
 
 
 def render_exec_approval(adapter: Any, command: str, description: str, smart_denied: bool,
-                         full_command_shown: bool) -> tuple[str, bool]:
+                         full_command_shown: bool, *, summary: str | None = None,
+                         language: str | None = None) -> tuple[str, bool]:
     """``(card text, truncated)`` for ``adapter``'s markup. A preview that cannot hold the whole command
     says so in the card: where the full command was sent just before it (``full_command_shown``), or
     that only Deny is offered because it could not be (#62359)."""
     if adapter._EA_REASON_BUDGET:
         description = adapter._ea_fit(str(description or ""), adapter._EA_REASON_BUDGET)
     key = "truncated_full_above" if full_command_shown else "truncated_deny_only"
-    cut_notice = "\n\n" + adapter._ea_escape(t(f"gateway.exec_approval.{key}", total=len(command)))
+    cut_notice = "\n\n" + adapter._ea_escape(t(f"gateway.exec_approval.{key}", lang=language, total=len(command)))
     capped = bool(adapter._EA_CARD_CAP)
+    header, reason_label = adapter._EA_HEADER, adapter._EA_REASON_LABEL
+    deadline, deny_line = adapter._ea_deadline_line(), adapter._EA_SMART_DENY_LINE
+    added = 0
+    if summary is not None:
+        previous = header + reason_label + deadline + (deny_line if smart_denied else "")
+        header = f"⚠️ {adapter._ea_escape(ea_header_text(language))}\n\n"
+        reason_label = "\n" + adapter._ea_escape(t("gateway.exec_approval.reason_label", lang=language)) + ": "
+        deadline = adapter._EA_DEADLINE_PREFIX + adapter._ea_escape(
+            format_approval_deadline_line(approval_timeout_seconds(), lang=language))
+        deny_line = "\n\n" + adapter._ea_escape(ea_smart_deny_line_text(language))
+        fixed = header + reason_label + deadline + (deny_line if smart_denied else "")
+        added = adapter.message_len_fn(fixed) - adapter.message_len_fn(previous)
+        room = adapter._exec_approval_cmd_budget("", smart_denied)
+        budget = min(900, max(0, room - added - adapter.message_len_fn(cut_notice) - _EA_MIN_PREVIEW - 2))
+        if plan := adapter._ea_fit(summary, budget, suffix="…"):
+            line = adapter._ea_escape(plan) + "\n\n"
+            header += line
+            added += adapter.message_len_fn(line)
     if capped:  # the reason gives way first: the deadline line and the cut notice always stay on the card
-        room = adapter._exec_approval_cmd_budget("", smart_denied) - adapter.message_len_fn(cut_notice)
+        room = adapter._exec_approval_cmd_budget("", smart_denied) - added - adapter.message_len_fn(cut_notice)
         description = adapter._ea_fit(str(description or ""), max(0, room - _EA_MIN_PREVIEW - len("...")))
     # A ``` inside the shown preview would close a markdown fence early; a longer fence holds it, and its
     # extra backticks come out of the preview budget.
-    base = adapter._exec_approval_cmd_budget(description, smart_denied)
+    base = adapter._exec_approval_cmd_budget(description, smart_denied) - (added if capped else 0)
 
     def fit(fence: str) -> str:
         budget = base - 2 * (len(fence) - 3)
@@ -154,11 +173,10 @@ def render_exec_approval(adapter: Any, command: str, description: str, smart_den
     truncated = preview != command
     notice = cut_notice if truncated else ""
     code_open, code_close = (part.replace("```", fence, 1) for part in (adapter._EA_CODE_OPEN, adapter._EA_CODE_CLOSE))
-    text = (f"{adapter._EA_HEADER}"
+    text = (f"{header}"
             f"{code_open}{adapter._ea_escape(preview)}{code_close}"
-            f"{adapter._EA_REASON_LABEL}{adapter._ea_escape(description)}{notice}"
-            f"{adapter._ea_deadline_line()}")
-    return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated
+            f"{reason_label}{adapter._ea_escape(description)}{notice}{deadline}")
+    return (text + deny_line if smart_denied else text), truncated
 
 
 async def card_shows_whole_command(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str],
@@ -203,3 +221,20 @@ async def send_full_command(adapter: Any, chat_id: str, command: str, metadata: 
     raw = getattr(result, "raw_response", None)
     clipped = isinstance(raw, dict) and bool(raw.get("warnings") or raw.get("partial_overflow"))
     return bool(getattr(result, "success", False)) and not clipped
+
+
+def prepare_exec_approval_display(data: dict, redact: Callable[[str], str], adapter: Any) -> tuple:
+    """Keep command identity separate and pass new kwargs only to supporting adapters."""
+    from agent.interrupt_compat import _accepts_keyword
+    command = redact(data.get("command", ""))
+    description = redact(data.get("description")) or ea_default_reason_text()
+    flags = {k: data.get(k, default) for k, default in
+             (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
+    presentation = {}
+    send = getattr(adapter, "send_exec_approval", None)
+    if isinstance(data.get("summary"), str) and send is not None:
+        for key in ("summary", "summary_language"):
+            value = data.get(key)
+            if isinstance(value, str) and _accepts_keyword(send, key):
+                presentation[key] = redact(value) if key == "summary" else value
+    return command, description, flags, presentation

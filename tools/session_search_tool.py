@@ -585,6 +585,16 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
     if hermes_home_key(target) != hermes_home_key(get_hermes_home()) and _cross_profile_reads_confined():
         raise PermissionError("this profile may only search its own sessions; reading another "
                               "profile's sessions is limited to the default profile")
+    if hermes_home_key(target) != hermes_home_key(get_hermes_home()):
+        from hermes_cli.config import check_config_version, load_config_readonly
+        # The normal loader can serve defaults/LKG after a parse failure;
+        # validate first so an unreadable policy never grants a foreign read.
+        check_config_version(raise_on_parse_error=True)
+        policy = load_config_readonly().get("session_search", {})
+        if not isinstance(policy, dict) or type(policy.get("current_profile_only", False)) is not bool:
+            raise ValueError("session_search.current_profile_only must be a boolean")
+        if policy.get("current_profile_only", False):
+            raise PermissionError("Session search is restricted to the current profile")
     if not profiles_mod.profile_exists(canon):
         raise ValueError(f"profile '{canon}' does not exist")
     reader = handles.enter_context(open_persistence_reader(target))
@@ -771,6 +781,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
         emb_profile, _, emb_id = session_id.partition("/")
+        emb_profile = emb_profile.removeprefix("@session:")
         if emb_id:
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
