@@ -440,6 +440,30 @@ def test_explicit_builtin_fallback_uses_existing_surface(monkeypatch):
     assert builtin_calls == [1]
 
 
+def test_missing_tldr_falls_back_to_one_builtin_prompt_and_denies(monkeypatch, tmp_path):
+    from approval import gate as approval
+
+    manager = PluginManager()
+    read_transport_config = approval_context._get_approval_transport_config
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "security:\n  approval:\n    transport: tldr\n    transport_fallback: builtin\n"
+    )
+    _configure_manual_guard(monkeypatch, approval, manager)
+    monkeypatch.setattr(approval_context, "_get_approval_transport_config", read_transport_config)
+    assert read_transport_config() == ("tldr", "builtin")
+    builtin_calls = []
+
+    result = approval.check_all_command_guards(
+        "synthetic-test-action",
+        "local",
+        approval_callback=lambda *args, **kwargs: builtin_calls.append(1) or "deny",
+    )
+
+    assert result["approved"] is False
+    assert builtin_calls == [1]
+
+
 def test_live_temp_home_fixture_plugin_routes_and_hardline_stays_core_owned(
     tmp_path, monkeypatch
 ):

@@ -31,10 +31,10 @@ _ELIGIBLE_MODEL_MARKER = "gpt-5.6"
 def is_native_compaction_model(
     model: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
 ) -> bool:
-    """Preserve gpt-5.6 eligibility; Astra (``-900k`` is a picker alias of the same wire slug)
-    additionally requires official Codex OAuth."""
-    return _ELIGIBLE_MODEL_MARKER in (model or "").lower() or (
-        is_astra_model(model)
+    """Keep GPT-5.6 eligibility and restrict verified Astra/GPT-6.2 models to official Codex OAuth."""
+    model_id = (model or "").lower()
+    return _ELIGIBLE_MODEL_MARKER in model_id or (
+        (is_astra_model(model) or model_id.strip() in ("gpt-6.2-sol", "gpt-6.2-astra"))
         and (provider or "").strip().lower() == "openai-codex"
         and is_official_codex_base_url(base_url or "")
     )
