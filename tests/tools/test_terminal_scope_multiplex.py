@@ -304,3 +304,87 @@ def test_launch_turn_binds_terminal_scope_once_multiplexing_is_active(
     finally:
         reset_terminal_scope(token)
     assert get_terminal_scope() is None
+
+
+def test_profile_terminal_config_expands_compose_host_paths(tmp_path, monkeypatch):
+    from terminal_backends.terminal_scope import build_profile_terminal_scope
+
+    monkeypatch.setenv("HERMES_HOST_DATA_DIR", "/host/hermes")
+    home = _profile(
+        tmp_path,
+        "expanded",
+        "terminal:\n  backend: docker\n  docker_volumes:\n"
+        "    - ${HERMES_HOST_DATA_DIR}/profiles/expanded:/opt/data:ro\n",
+    )
+
+    scope = build_profile_terminal_scope(home)
+
+    assert json.loads(scope["TERMINAL_DOCKER_VOLUMES"]) == [
+        "/host/hermes/profiles/expanded:/opt/data:ro"
+    ]
+
+def test_profile_terminal_paths_expand_with_multiplex_secret_scope(tmp_path, monkeypatch):
+    from agent.secret_scope import (
+        get_secret,
+        reset_secret_scope,
+        set_multiplex_active,
+        set_secret_scope,
+    )
+    from terminal_backends.terminal_scope import build_profile_terminal_scope
+
+    monkeypatch.setenv("HERMES_HOST_DATA_DIR", "/host/hermes")
+    monkeypatch.setenv("HERMES_HOST_GOOGLE_WORKSPACE_DIR", "/host/google")
+    monkeypatch.setenv("HERMES_HOST_RTK_DIR", "/host/rtk")
+    monkeypatch.setenv("HERMES_HOST_KNOWLEDGE_VAULT_DIR", "/host/vault")
+    monkeypatch.setenv("HERMES_TEST_PEER_SECRET", "synthetic-peer-value")
+    home = _profile(
+        tmp_path,
+        "expanded-multiplex",
+        "terminal:\n  backend: docker\n  docker_volumes:\n"
+        "    - ${HERMES_HOST_DATA_DIR}/profiles/expanded:/opt/data:ro\n"
+        "    - ${env:HERMES_HOST_GOOGLE_WORKSPACE_DIR}:/home/pn/.hermes:rw\n"
+        "    - ${HERMES_HOST_RTK_DIR}:/var/lib/rtk:rw\n"
+        "    - ${HERMES_HOST_KNOWLEDGE_VAULT_DIR}:/knowledge/vault:rw\n",
+    )
+    set_multiplex_active(True)
+    token = set_secret_scope({})
+    try:
+        assert get_secret("HERMES_TEST_PEER_SECRET") is None
+        assert get_secret("HERMES_HOST_GOOGLE_WORKSPACE_DIR") == "/host/google"
+        scope = build_profile_terminal_scope(home)
+    finally:
+        reset_secret_scope(token)
+        set_multiplex_active(False)
+
+    assert json.loads(scope["TERMINAL_DOCKER_VOLUMES"]) == [
+        "/host/hermes/profiles/expanded:/opt/data:ro",
+        "/host/google:/home/pn/.hermes:rw",
+        "/host/rtk:/var/lib/rtk:rw",
+        "/host/vault:/knowledge/vault:rw",
+    ]
+
+
+def test_profile_terminal_does_not_expand_the_callers_secret(tmp_path, monkeypatch):
+    from agent.secret_scope import get_secret, reset_secret_scope, set_secret_scope
+    from terminal_backends.terminal_scope import build_profile_terminal_scope
+
+    monkeypatch.setenv("HERMES_HOST_DATA_DIR", "/host/hermes")
+    target = _profile(
+        tmp_path,
+        "target",
+        "terminal:\n  backend: docker\n  cwd: ${HERMES_TEST_CALLER_PATH}\n  docker_volumes:\n"
+        "    - ${HERMES_HOST_DATA_DIR}/target:/opt/data:ro\n"
+        "    - ${env:HERMES_TEST_CALLER_PATH}:/caller:ro\n",
+    )
+    token = set_secret_scope({"HERMES_TEST_CALLER_PATH": "/host/only-for-caller"})
+    try:
+        assert get_secret("HERMES_TEST_CALLER_PATH") == "/host/only-for-caller"
+        scope = build_profile_terminal_scope(target)
+    finally:
+        reset_secret_scope(token)
+
+    assert scope["TERMINAL_CWD"] == "${HERMES_TEST_CALLER_PATH}"
+    assert json.loads(scope["TERMINAL_DOCKER_VOLUMES"]) == [
+        "/host/hermes/target:/opt/data:ro",
+        "${env:HERMES_TEST_CALLER_PATH}:/caller:ro",
+    ]

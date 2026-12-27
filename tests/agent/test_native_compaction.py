@@ -353,6 +353,49 @@ class TestResponseCapture:
         # Internal stamp must not go over the wire.
         assert "_issuer_kind" not in replayed[0]
 
+    @pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])
+    def test_codex_replays_checkpoint_after_reopening_session(self, tmp_path, model):
+        from agent.native_compaction import resolve_native_compaction_capabilities
+        from agent.transports.codex import ResponsesApiTransport
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_read import conversation
+        from tests.fixtures.storage_seed import seed_messages, seed_session
+
+        scope = profile_scope(home=tmp_path)
+        session_id = "native-compaction-test"
+        fact = "The handoff code is BOX-629."
+        checkpoint = {"type": "compaction", "encrypted_content": "opaque-checkpoint"}
+        with open_persistence(scope) as db:
+            seed_session(db, session_id, "cli", model=model)
+            seed_messages(
+                db, session_id,
+                {"role": "user", "content": "Give me a handoff code."},
+                {"role": "assistant", "content": fact},
+                {"role": "user", "content": "Keep it for later."},
+                {"role": "assistant", "content": "OK", "codex_reasoning_items": [
+                    {**checkpoint, "_issuer_kind": "codex_backend"},
+                ]},
+            )
+        with open_persistence(scope) as db:
+            messages = conversation(db, session_id)
+        messages.append({"role": "user", "content": "What was the code?"})
+
+        base_url = "https://chatgpt.com/backend-api/codex"
+        agent = _agent(model=model, base_url=base_url, threshold=4_000)
+        agent.provider = "openai-codex"
+        agent.runtime_capabilities = resolve_native_compaction_capabilities(
+            model=model, provider=agent.provider, base_url=base_url, is_codex_backend=True,
+        )
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model=model, messages=messages, provider=agent.provider, base_url=base_url,
+            is_codex_backend=True,
+            context_management=native_compaction_context_management(agent, is_codex_backend=True),
+        )
+
+        assert kwargs["context_management"] == [{"type": "compaction", "compact_threshold": 4_000}]
+        assert [item for item in kwargs["input"] if item.get("type") == "compaction"] == [checkpoint]
+        assert all(fact not in str(item) for item in kwargs["input"])
+
     def test_foreign_issuer_compaction_item_dropped(self):
         from agent.codex_responses_adapter import _chat_messages_to_responses_input
 

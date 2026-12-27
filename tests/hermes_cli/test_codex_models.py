@@ -465,3 +465,29 @@ def test_catalog_falls_back_to_the_ungated_sentinel_when_newest_client_is_reject
     entries, status = fetch_codex_catalog_entries(rejecting)
     assert [e["slug"] for e in entries] == ["gpt-5.5"] and status == 200
     assert fetch_codex_catalog_entries(lambda url: _Resp(200, [])) == ([], 200)
+
+
+def test_astra63_catalog_model_reaches_codex_request(monkeypatch):
+    from agent.transports.codex import ResponsesApiTransport
+
+    class CatalogResponse:
+        status_code = 200
+
+        def json(self):
+            return {"models": [{"slug": "gpt-6.3-astra", "visibility": "list"}]}
+
+    monkeypatch.setattr("httpx.get", lambda *args, **kwargs: CatalogResponse())
+    base_url = "https://chatgpt.com/backend-api/codex"
+    models = get_codex_model_ids(_codex_jwt("astra63-test"), base_url=base_url)
+    assert "gpt-6.3-astra" in models
+
+    request = ResponsesApiTransport().build_kwargs(
+        model=models[models.index("gpt-6.3-astra")],
+        messages=[{"role": "user", "content": "Reply with OK."}],
+        provider="openai-codex",
+        base_url=base_url,
+        is_codex_backend=True,
+        reasoning_config={"effort": "medium", "enabled": True},
+    )
+    assert request["model"] == "gpt-6.3-astra"
+    assert request["reasoning"]["effort"] == "medium"

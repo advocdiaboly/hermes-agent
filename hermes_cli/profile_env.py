@@ -22,11 +22,19 @@ from hermes_cli import profiles_run_elsewhere
 # They keep reading os.environ even in multiplex mode (routing them through the
 # fail-closed path would wrongly crash). Keep this tight — when in doubt a
 # value is a profile secret. Membership is exact name OR prefix.
+HOST_MOUNT_VARIABLES = (
+    "HERMES_HOST_DATA_DIR",
+    "HERMES_HOST_GOOGLE_WORKSPACE_DIR",
+    "HERMES_HOST_RTK_DIR",
+    "HERMES_HOST_KNOWLEDGE_VAULT_DIR",
+)
+
 _GLOBAL_ENV_EXACT = frozenset({
     # Hermes runtime / deployment
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_GATEWAY_LOCK_DIR",
     "HERMES_MAX_ITERATIONS", "HERMES_API_TIMEOUT",
     "HERMES_REDACT_SECRETS", "HERMES_NOUS_TIMEOUT_SECONDS",
+    *HOST_MOUNT_VARIABLES,
     "_HERMES_GATEWAY",
     # Managed-scope bootstrap: launch-only (see hermes_constants.LAUNCH_ONLY_ENV_KEYS) —
     # every process must resolve the SAME directory or a routed child silently loses

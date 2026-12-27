@@ -7,8 +7,9 @@ The agent mediates between this script and the user (works on CLI, Telegram, Dis
 Commands:
   setup.py --check                          # Is auth valid? Exit 0 = yes, 1 = no
   setup.py --client-secret /path/to.json    # Store OAuth client credentials
-  setup.py --auth-url                       # Print the OAuth URL for user to visit
-  setup.py --auth-code CODE                 # Exchange auth code for token
+  setup.py --auth-url --services tasks --format json
+                                            # Print scoped OAuth URL as JSON
+  setup.py --auth-code CODE --format json   # Exchange auth code for token
   setup.py --revoke                         # Revoke and delete stored token
   setup.py --install-deps                   # Install Python dependencies only
 
@@ -27,7 +28,9 @@ import argparse
 import json
 import os
 import sys
+from importlib.metadata import PackageNotFoundError, version as _distribution_version
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 try:
     import pm
@@ -47,6 +50,7 @@ HERMES_HOME = get_hermes_home()
 TOKEN_PATH = HERMES_HOME / "google_token.json"
 CLIENT_SECRET_PATH = HERMES_HOME / "google_client_secret.json"
 PENDING_AUTH_PATH = HERMES_HOME / "google_oauth_pending.json"
+LAST_AUTH_URL_PATH = HERMES_HOME / "google_oauth_last_url.txt"
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -57,7 +61,21 @@ SCOPES = [
     "https://www.googleapis.com/auth/contacts.readonly",
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/tasks",
 ]
+
+SERVICE_SCOPES = {
+    "email": SCOPES[0:3],
+    "gmail": SCOPES[0:3],
+    "calendar": [SCOPES[3]],
+    "drive": [SCOPES[4]],
+    "contacts": [SCOPES[5]],
+    "people": [SCOPES[5]],
+    "sheets": [SCOPES[6]],
+    "docs": [SCOPES[7]],
+    "documents": [SCOPES[7]],
+    "tasks": [SCOPES[8]],
+}
 
 # OAuth redirect for "out of band" manual code copy flow.
 # Google deprecated OOB, so we use a localhost redirect and tell the user to
@@ -79,12 +97,14 @@ def _load_token_payload(path: Path = TOKEN_PATH) -> dict:
         return {}
 
 
-def _missing_scopes_from_payload(payload: dict) -> list[str]:
-    raw = payload.get("scopes") or payload.get("scope")
-    if not raw:
+def _missing_scopes_from_payload(
+    payload: dict, expected_scopes: list[str] | None = None
+) -> list[str]:
+    raw = payload.get("scopes", payload.get("scope"))
+    if raw is None:
         return []
     granted = {s.strip() for s in (raw.split() if isinstance(raw, str) else raw) if s.strip()}
-    return sorted(scope for scope in SCOPES if scope not in granted)
+    return sorted(scope for scope in (expected_scopes or SCOPES) if scope not in granted)
 
 
 def _format_missing_scopes(missing_scopes: list[str]) -> str:
@@ -96,11 +116,81 @@ def _format_missing_scopes(missing_scopes: list[str]) -> str:
     )
 
 
+def _resolve_scopes(services: str | None) -> tuple[list[str], list[str]]:
+    raw = (services or "all").strip().lower()
+    if not raw or raw == "all":
+        return list(SCOPES), ["all"]
+
+    requested = [part.strip() for part in raw.split(",") if part.strip()]
+    if not requested:
+        print("ERROR: --services requires at least one service.")
+        sys.exit(2)
+    unknown = sorted(set(requested) - set(SERVICE_SCOPES))
+    if unknown:
+        print(f"ERROR: Unknown service(s): {', '.join(unknown)}")
+        print(f"Known services: all, {', '.join(sorted(SERVICE_SCOPES))}")
+        sys.exit(2)
+
+    scopes = []
+    for service in requested:
+        for scope in SERVICE_SCOPES[service]:
+            if scope not in scopes:
+                scopes.append(scope)
+    return scopes, requested
+
+
+def _expected_scopes_from_payload(payload: dict) -> list[str]:
+    services = payload.get("services")
+    if not services:
+        return list(SCOPES)
+    scopes, _ = _resolve_scopes(",".join(services))
+    return scopes
+
+
+# Keep the preinstalled versions aligned with Dockerfile.terminal in hermes_infra.
+REQUIRED_PACKAGES = (
+    "google-api-python-client==2.194.0",
+    "google-auth==2.55.1",
+    "google-auth-oauthlib==1.3.1",
+    "google-auth-httplib2==0.3.1",
+    "httplib2==0.32.0",
+    "pyasn1==0.6.4",
+)
+
+
+def _missing_required_packages() -> list[str]:
+    """Return exact requirements absent or stale in this interpreter.
+
+    All REQUIRED_PACKAGES entries are exact ``name==version`` pins, so a
+    direct version comparison is sufficient — no ``packaging`` dependency
+    needed in this standalone script.
+    """
+    missing = []
+    for spec in REQUIRED_PACKAGES:
+        name, _, wanted = spec.partition("==")
+        try:
+            if _distribution_version(name) != wanted:
+                missing.append(spec)
+        except PackageNotFoundError:
+            missing.append(spec)
+    return missing
+
+
+def _check_preinstalled_deps() -> bool:
+    missing = _missing_required_packages()
+    if missing:
+        print("ERROR: Run this script in the Hermes environment and use hermes setup first.")
+        print("Missing or mismatched Google dependencies: " + ", ".join(missing))
+    return not missing
+
+
 def install_deps():
-    """Sync Hermes' declared Google extra, ready for the next process."""
+    """Sync Hermes' Google extra or check the preinstalled standalone dependencies."""
     if pm is None:
-        print("ERROR: Run this script in the Hermes environment; use hermes setup first.")
-        return False
+        if not _check_preinstalled_deps():
+            return False
+        print("Google dependencies are already installed.")
+        return True
     try:
         pm.sync_venv(["google"], explicit=True)
     except Exception as exc:
@@ -111,10 +201,11 @@ def install_deps():
 
 
 def _ensure_deps():
-    """Let PM check imports and stop if activation needs a new process."""
+    """Use PM in Hermes and require pinned dependencies in a standalone runner."""
     if pm is None:
-        print("ERROR: Run this script in the Hermes environment; use hermes setup first.")
-        sys.exit(1)
+        if not _check_preinstalled_deps():
+            sys.exit(1)
+        return
     try:
         pm.ensure_import("google")
     except Exception as exc:
@@ -132,8 +223,16 @@ def check_auth_live():
         from googleapiclient.discovery import build
         from google.oauth2.credentials import Credentials
         creds = Credentials.from_authorized_user_file(str(TOKEN_PATH))
-        service = build("calendar", "v3", credentials=creds)
-        service.calendarList().list(maxResults=1).execute()
+        payload = _load_token_payload(TOKEN_PATH)
+        scopes = payload.get("scopes") or payload.get("scope") or []
+        if isinstance(scopes, str):
+            scopes = scopes.split()
+        if SERVICE_SCOPES["tasks"][0] in scopes and SERVICE_SCOPES["calendar"][0] not in scopes:
+            service = build("tasks", "v1", credentials=creds)
+            service.tasklists().list(maxResults=1).execute()
+        else:
+            service = build("calendar", "v3", credentials=creds)
+            service.calendarList().list(maxResults=1).execute()
         print("LIVE_CHECK_OK: Real API call succeeded.")
         return True
     except Exception as e:
@@ -169,8 +268,9 @@ def check_auth(quiet: bool = False):
         return False
 
     payload = _load_token_payload(TOKEN_PATH)
+    expected_scopes = _expected_scopes_from_payload(payload)
     if creds.valid:
-        missing_scopes = _missing_scopes_from_payload(payload)
+        missing_scopes = _missing_scopes_from_payload(payload, expected_scopes)
         if missing_scopes:
             print(f"AUTHENTICATED (partial): Token valid but missing {len(missing_scopes)} scopes:")
             for s in missing_scopes:
@@ -182,11 +282,14 @@ def check_auth(quiet: bool = False):
     if creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-            write_private_json(
-                TOKEN_PATH,
-                _normalize_authorized_user_payload(json.loads(creds.to_json())),
+            refreshed_payload = _normalize_authorized_user_payload(json.loads(creds.to_json()))
+            for key in ("services", "scopes", "scope"):
+                if key in payload and not refreshed_payload.get(key):
+                    refreshed_payload[key] = payload[key]
+            write_private_json(TOKEN_PATH, refreshed_payload)
+            missing_scopes = _missing_scopes_from_payload(
+                _load_token_payload(TOKEN_PATH), expected_scopes
             )
-            missing_scopes = _missing_scopes_from_payload(_load_token_payload(TOKEN_PATH))
             if missing_scopes:
                 print(f"AUTHENTICATED (partial): Token refreshed but missing {len(missing_scopes)} scopes:")
                 for s in missing_scopes:
@@ -238,7 +341,9 @@ def store_client_secret(path: str):
     print(f"OK: Client secret saved to {CLIENT_SECRET_PATH}")
 
 
-def _save_pending_auth(*, state: str, code_verifier: str):
+def _save_pending_auth(
+    *, state: str, code_verifier: str, requested_scopes: list[str], services: list[str]
+):
     """Persist the OAuth session bits needed for a later token exchange."""
     write_private_json(
         PENDING_AUTH_PATH,
@@ -246,6 +351,8 @@ def _save_pending_auth(*, state: str, code_verifier: str):
             "state": state,
             "code_verifier": code_verifier,
             "redirect_uri": REDIRECT_URI,
+            "requested_scopes": requested_scopes,
+            "services": services,
         },
     )
 
@@ -288,18 +395,12 @@ def _extract_code_and_state(code_or_url: str) -> tuple[str, str | None]:
     return params["code"][0], state
 
 
-def get_auth_url():
-    """Print the OAuth authorization URL. User visits this in a browser."""
-    if not CLIENT_SECRET_PATH.exists():
-        print("ERROR: No client secret stored. Run --client-secret first.")
-        sys.exit(1)
-
-    _ensure_deps()
+def _start_auth(requested_scopes: list[str], services: list[str]) -> str:
     from google_auth_oauthlib.flow import Flow
 
     flow = Flow.from_client_secrets_file(
         str(CLIENT_SECRET_PATH),
-        scopes=SCOPES,
+        scopes=requested_scopes,
         redirect_uri=REDIRECT_URI,
         autogenerate_code_verifier=True,
     )
@@ -307,12 +408,47 @@ def get_auth_url():
         access_type="offline",
         prompt="consent",
     )
-    _save_pending_auth(state=state, code_verifier=flow.code_verifier)
-    # Print just the URL so the agent can extract it cleanly
-    print(auth_url)
+    _save_pending_auth(
+        state=state,
+        code_verifier=flow.code_verifier,
+        requested_scopes=requested_scopes,
+        services=services,
+    )
+    # The URL includes the pending OAuth state.
+    file = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=LAST_AUTH_URL_PATH.parent, delete=False
+    )
+    temp_path = Path(file.name)
+    try:
+        with file:
+            file.write(auth_url)
+        temp_path.replace(LAST_AUTH_URL_PATH)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return auth_url
 
 
-def exchange_auth_code(code: str):
+def get_auth_url(services: str | None = None, output_format: str = "text"):
+    """Print the OAuth authorization URL. User visits this in a browser."""
+    if not CLIENT_SECRET_PATH.exists():
+        print("ERROR: No client secret stored. Run --client-secret first.")
+        sys.exit(1)
+
+    requested_scopes, service_names = _resolve_scopes(services)
+    _ensure_deps()
+    auth_url = _start_auth(requested_scopes, service_names)
+    if output_format == "json":
+        print(json.dumps({
+            "auth_url": auth_url,
+            "services": service_names,
+            "scopes": requested_scopes,
+            "last_auth_url_path": str(LAST_AUTH_URL_PATH),
+        }, indent=2))
+    else:
+        print(auth_url)
+
+
+def exchange_auth_code(code: str, output_format: str = "text"):
     """Exchange the authorization code for a token and save it."""
     if not CLIENT_SECRET_PATH.exists():
         print("ERROR: No client secret stored. Run --client-secret first.")
@@ -330,12 +466,13 @@ def exchange_auth_code(code: str):
     from urllib.parse import parse_qs, urlparse
 
     # Extract granted scopes from the callback URL if the user pasted the full redirect URL.
-    granted_scopes = list(SCOPES)
+    requested_scopes = list(pending_auth.get("requested_scopes") or SCOPES)
+    granted_scopes = list(requested_scopes)
     if isinstance(raw_callback, str) and raw_callback.startswith("http"):
         params = parse_qs(urlparse(raw_callback).query)
         scope_val = (params.get("scope") or [""])[0].strip()
         if scope_val:
-            granted_scopes = scope_val.split()
+            granted_scopes = [scope for scope in scope_val.split() if scope in requested_scopes]
 
     flow = Flow.from_client_secrets_file(
         str(CLIENT_SECRET_PATH),
@@ -350,8 +487,19 @@ def exchange_auth_code(code: str):
         os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
         flow.fetch_token(code=code)
     except Exception as e:
-        print(f"ERROR: Token exchange failed: {e}")
-        print("The code may have expired. Run --auth-url to get a fresh URL.")
+        if output_format == "json":
+            services = pending_auth.get("services") or ["all"]
+            fresh_auth_url = _start_auth(requested_scopes, services)
+            print(json.dumps({
+                "error": "token_exchange_failed",
+                "message": str(e),
+                "fresh_auth_url": fresh_auth_url,
+                "services": services,
+                "scopes": requested_scopes,
+            }, indent=2))
+        else:
+            print(f"ERROR: Token exchange failed: {e}")
+            print("The code may have expired. Run --auth-url to get a fresh URL.")
         sys.exit(1)
 
     creds = flow.credentials
@@ -362,20 +510,30 @@ def exchange_auth_code(code: str):
     # with invalid_scope if the user only authorized a subset.
     actually_granted = list(creds.granted_scopes or []) if hasattr(creds, "granted_scopes") and creds.granted_scopes else []
     if actually_granted:
-        token_payload["scopes"] = actually_granted
+        token_payload["scopes"] = [scope for scope in actually_granted if scope in requested_scopes]
     elif granted_scopes != SCOPES:
         # granted_scopes was extracted from the callback URL
         token_payload["scopes"] = granted_scopes
+    token_payload["services"] = pending_auth.get("services") or ["all"]
 
-    missing_scopes = _missing_scopes_from_payload(token_payload)
-    if missing_scopes:
+    missing_scopes = _missing_scopes_from_payload(token_payload, requested_scopes)
+    if missing_scopes and output_format != "json":
         print(f"WARNING: Token missing some Google Workspace scopes: {', '.join(missing_scopes)}")
         print("Some services may not be available.")
 
     write_private_json(TOKEN_PATH, token_payload)
     PENDING_AUTH_PATH.unlink(missing_ok=True)
-    print(f"OK: Authenticated. Token saved to {TOKEN_PATH}")
-    print(f"Profile-scoped token location: {display_hermes_home()}/google_token.json")
+    if output_format == "json":
+        print(json.dumps({
+            "status": "authenticated",
+            "token_path": str(TOKEN_PATH),
+            "services": token_payload["services"],
+            "scopes": token_payload.get("scopes", []),
+            "missing_scopes": missing_scopes,
+        }, indent=2))
+    else:
+        print(f"OK: Authenticated. Token saved to {TOKEN_PATH}")
+        print(f"Profile-scoped token location: {display_hermes_home()}/google_token.json")
 
 
 def revoke():
@@ -389,7 +547,7 @@ def revoke():
     from google.auth.transport.requests import Request
 
     try:
-        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
+        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH))
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
 
@@ -421,6 +579,17 @@ def main():
     group.add_argument("--auth-code", metavar="CODE", help="Exchange auth code for token")
     group.add_argument("--revoke", action="store_true", help="Revoke and delete stored token")
     group.add_argument("--install-deps", action="store_true", help="Install Python dependencies")
+    parser.add_argument(
+        "--services",
+        default="all",
+        help="Comma-separated services to request during --auth-url",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format for --auth-url and --auth-code",
+    )
     args = parser.parse_args()
 
     if args.check:
@@ -430,9 +599,9 @@ def main():
     elif args.client_secret:
         store_client_secret(args.client_secret)
     elif args.auth_url:
-        get_auth_url()
+        get_auth_url(args.services, args.format)
     elif args.auth_code:
-        exchange_auth_code(args.auth_code)
+        exchange_auth_code(args.auth_code, args.format)
     elif args.revoke:
         revoke()
     elif args.install_deps:

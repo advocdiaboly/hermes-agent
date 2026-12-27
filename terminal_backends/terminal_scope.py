@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,6 +27,7 @@ from hermes_cli.terminal_env import (
 )
 
 logger = logging.getLogger(__name__)
+_HOST_MOUNT_REF = re.compile(r"\$\{(?:env:)?(" + "|".join(profile_env.HOST_MOUNT_VARIABLES) + r")\}")
 _TERMINAL_TASK: ContextVar[str | None] = ContextVar("terminal_task", default=None)
 
 
@@ -255,6 +257,15 @@ def build_profile_terminal_scope(
             raise TerminalPolicyUnavailable(f"cannot parse {config_path}: top-level YAML is not a mapping")
         raw_terminal = raw.get("terminal") if isinstance(raw, dict) else None
         if isinstance(raw_terminal, dict):
+            volumes = raw_terminal.get("docker_volumes")
+            if isinstance(volumes, list):
+                # This builder also runs before rebinding the target profile.
+                # Only expand deployment paths, never the caller's secrets.
+                raw_terminal = {**raw_terminal, "docker_volumes": [
+                    _HOST_MOUNT_REF.sub(lambda ref: os.environ.get(ref[1], ref[0]), volume)
+                    if isinstance(volume, str) else volume
+                    for volume in volumes
+                ]}
             _apply_terminal_mapping(scope, raw_terminal)
             image_pinned = image_pinned or raw_terminal.get("docker_image") is not None
     managed_terminal = managed_scope.apply_managed_overlay({}).get("terminal")

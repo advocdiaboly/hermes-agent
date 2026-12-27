@@ -172,7 +172,9 @@ def test_client_secret_is_stored_owner_only(setup_module, tmp_path):
 def test_pending_auth_is_saved_owner_only(setup_module):
     setup_module.PENDING_AUTH_PATH.unlink()
 
-    setup_module._save_pending_auth(state="s", code_verifier="v")
+    setup_module._save_pending_auth(
+        state="s", code_verifier="v", requested_scopes=["fixture-scope"], services=["tasks"]
+    )
 
     assert setup_module.PENDING_AUTH_PATH.stat().st_mode & 0o777 == 0o600
     assert json.loads(setup_module.PENDING_AUTH_PATH.read_text(encoding="utf-8"))["code_verifier"] == "v"
